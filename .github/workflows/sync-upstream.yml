@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: sync-upstream
@@ -19,21 +19,31 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Check SYNC_TOKEN secret
+      - name: Check GitHub App secrets
         env:
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          APP_CLIENT_ID: ${{ vars.SYNC_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
         run: |
-          if [ -z "${SYNC_TOKEN}" ]; then
-            echo "::error::Missing repository secret SYNC_TOKEN. Create a fine-grained PAT with Contents and Workflows write access scoped to this repository, then add it as the SYNC_TOKEN Actions secret."
+          if [ -z "${APP_CLIENT_ID}" ] || [ -z "${APP_PRIVATE_KEY}" ]; then
+            echo "::error::Missing GitHub App configuration. Add the repository variable SYNC_APP_CLIENT_ID and the repository secret SYNC_APP_PRIVATE_KEY."
             exit 1
           fi
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
 
       - name: Checkout fork
         uses: actions/checkout@v7
         with:
           ref: schema-7
           fetch-depth: 0
-          token: ${{ secrets.SYNC_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
           persist-credentials: true
 
       - name: Merge upstream
