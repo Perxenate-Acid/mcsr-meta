@@ -1,0 +1,96 @@
+name: Mirror to Gitee
+
+on:
+  workflow_run:
+    workflows: ["Sync upstream"]
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitee
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    # Run after a successful GitHub sync, or when started manually.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check GITEE_TOKEN secret
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "::error::Missing repository secret GITEE_TOKEN. Create a Gitee personal access token with the projects and user_info permissions, then add it as the GITEE_TOKEN Actions secret."
+            exit 1
+          fi
+
+      - name: Mirror GitHub repository to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_DEFAULT_BRANCH: schema-7
+        run: |
+          set -euo pipefail
+          api="https://gitee.com/api/v5"
+
+          # Resolve the Gitee account that owns GITEE_TOKEN.
+          if ! user_json="$(curl -fsS --get --data-urlencode "access_token=${GITEE_TOKEN}" "${api}/user")"; then
+            echo "::error::Could not query the Gitee API with GITEE_TOKEN. Check that the token is valid and has the projects and user_info permissions."
+            exit 1
+          fi
+          gitee_user="$(printf '%s' "${user_json}" | jq -r '.login // empty')"
+          if [ -z "${gitee_user}" ]; then
+            echo "::error::Could not resolve the Gitee account from GITEE_TOKEN. Make sure the token has the user_info permission."
+            exit 1
+          fi
+
+          repo_name="${GITHUB_REPOSITORY#*/}"
+          repo_url="${api}/repos/${gitee_user}/${repo_name}"
+
+          # The public Gitee repository must exist first. Personal tokens cannot
+          # reliably create public repositories through the Gitee API.
+          if ! repo_json="$(curl -fsS --get --data-urlencode "access_token=${GITEE_TOKEN}" "${repo_url}")"; then
+            echo "::error::Gitee repository ${gitee_user}/${repo_name} was not found. Create a public repository named ${repo_name} under your Gitee account, then rerun this workflow."
+            exit 1
+          fi
+          if [ "$(printf '%s' "${repo_json}" | jq -r '.private')" = "true" ]; then
+            echo "::error::Gitee repository ${gitee_user}/${repo_name} is private. Make it public in the Gitee repository settings, then rerun this workflow."
+            exit 1
+          fi
+
+          rm -rf mirror.git
+          git clone --mirror "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" mirror.git
+          cd mirror.git
+          git remote add gitee "https://gitee.com/${gitee_user}/${repo_name}.git"
+
+          export GITEE_USERNAME="${gitee_user}"
+          git_gitee() {
+            git -c credential.helper= \
+                -c credential.helper='!f() { printf "username=%s\n" "$GITEE_USERNAME"; printf "password=%s\n" "$GITEE_TOKEN"; }; f' \
+                "$@"
+          }
+
+          # Publish branches first so the target default branch exists on Gitee
+          # before we prune any stale refs during the final mirror push.
+          git_gitee push --force gitee 'refs/heads/*:refs/heads/*'
+          if [ -n "$(git tag)" ]; then
+            git_gitee push --force --tags gitee
+          fi
+
+          # Keep the Gitee default branch in sync with the GitHub default branch.
+          curl -fsS -X PATCH "${repo_url}?access_token=${GITEE_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -cn --arg name "${repo_name}" --arg branch "${GITEE_DEFAULT_BRANCH}" '{name: $name, default_branch: $branch}')" \
+            > /dev/null
+
+          # Final full mirror, including pruning refs that no longer exist on GitHub.
+          git_gitee push --mirror gitee
+
+          echo "Mirrored ${GITHUB_REPOSITORY} to https://gitee.com/${gitee_user}/${repo_name}"
