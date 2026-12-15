@@ -1,0 +1,89 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # 12:09 Beijing time (UTC+8) = 04:09 UTC. GitHub Actions cron uses UTC.
+    - cron: "9 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check SYNC_TOKEN secret
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "${SYNC_TOKEN}" ]; then
+            echo "::error::Missing repository secret SYNC_TOKEN. Create a fine-grained PAT with Contents and Workflows write access scoped to this repository, then add it as the SYNC_TOKEN Actions secret."
+            exit 1
+          fi
+
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          ref: schema-7
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+          persist-credentials: true
+
+      - name: Merge upstream
+        env:
+          UPSTREAM_REPOSITORY: tildejustin/mcsr-meta
+          UPSTREAM_BRANCH: schema-7
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "Fork is already up to date with upstream/${UPSTREAM_BRANCH}."
+          else
+            # [skip ci] avoids triggering push-triggered workflows in the fork
+            # (for example the upstream build dispatch workflow) on every sync.
+            if ! git merge --no-edit \
+              -m "chore: sync upstream (${UPSTREAM_REPOSITORY}@${UPSTREAM_BRANCH}) [skip ci]" \
+              "upstream/${UPSTREAM_BRANCH}"; then
+              echo "::error::Merge conflict while syncing upstream. Nothing was pushed; resolve manually."
+              git merge --abort || true
+              exit 1
+            fi
+          fi
+
+      - name: Keep scheduled workflows active
+        run: |
+          set -euo pipefail
+          last_commit="$(git log -1 --format=%ct HEAD)"
+          now="$(date -u +%s)"
+          age_days=$(( (now - last_commit) / 86400 ))
+          echo "Last commit is ${age_days} day(s) old."
+
+          # GitHub disables scheduled workflows in public repositories after
+          # 60 days without repository activity. Make a real commit well before
+          # that if the repository has otherwise been idle.
+          if [ "${age_days}" -lt 45 ]; then
+            echo "Keepalive commit not needed."
+            exit 0
+          fi
+
+          {
+            echo "This file is updated automatically to keep scheduled workflows enabled."
+            echo "Last keepalive: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > .github/keepalive.txt
+          git add .github/keepalive.txt
+          git commit -m "chore: keep scheduled workflows active [skip ci]"
+
+      - name: Push changes
+        run: git push origin HEAD:schema-7
