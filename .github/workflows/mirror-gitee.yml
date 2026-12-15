@@ -90,6 +90,11 @@ jobs:
             -d "$(jq -cn --arg name "${repo_name}" --arg branch "${GITEE_DEFAULT_BRANCH}" '{name: $name, default_branch: $branch}')" \
             > /dev/null
 
+          # The pushes above created local remote-tracking refs (for example
+          # refs/remotes/gitee/main). Drop them so the final mirror push does not
+          # try to publish refs/remotes/gitee/*, which Gitee rejects as hidden refs.
+          git for-each-ref --format='delete %(refname)' refs/remotes/gitee | git update-ref --stdin
+
           # Final full mirror, including pruning refs that no longer exist on GitHub.
           git_gitee push --mirror gitee
 
