@@ -16,7 +16,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Check SYNC_TOKEN secret
@@ -101,9 +101,12 @@ jobs:
           fi
 
           api="https://gitee.com/api/v5"
+          curl_gitee() {
+            curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 "$@"
+          }
 
-          # Resolve the Gitee account that owns GITEE_TOKEN.
-          if ! user_json="$(curl -fsS --get --data-urlencode "access_token=${GITEE_TOKEN}" "${api}/user")"; then
+          echo "Resolving the Gitee account from GITEE_TOKEN..."
+          if ! user_json="$(curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" "${api}/user")"; then
             echo "::error::Could not query the Gitee API with GITEE_TOKEN. Check that the token is valid and has the projects and user_info permissions."
             exit 1
           fi
@@ -116,9 +119,8 @@ jobs:
           repo_name="${GITHUB_REPOSITORY#*/}"
           repo_url="${api}/repos/${gitee_user}/${repo_name}"
 
-          # The public Gitee repository must exist first. Personal tokens cannot
-          # reliably create public repositories through the Gitee API.
-          if ! repo_json="$(curl -fsS --get --data-urlencode "access_token=${GITEE_TOKEN}" "${repo_url}")"; then
+          echo "Checking Gitee repository ${gitee_user}/${repo_name}..."
+          if ! repo_json="$(curl_gitee --get --data-urlencode "access_token=${GITEE_TOKEN}" "${repo_url}")"; then
             echo "::error::Gitee repository ${gitee_user}/${repo_name} was not found. Create a public repository named ${repo_name} under your Gitee account, then rerun this workflow."
             exit 1
           fi
@@ -127,7 +129,7 @@ jobs:
             exit 1
           fi
 
-          # Refresh remote-tracking branches/tags from GitHub after the sync push.
+          echo "Refreshing refs from GitHub..."
           git fetch --no-tags --prune origin '+refs/heads/*:refs/remotes/origin/*'
           git fetch --force --tags origin
           git remote add gitee "https://gitee.com/${gitee_user}/${repo_name}.git"
@@ -136,23 +138,45 @@ jobs:
           git_gitee() {
             git -c credential.helper= \
                 -c credential.helper='!f() { printf "username=%s\n" "$GITEE_USERNAME"; printf "password=%s\n" "$GITEE_TOKEN"; }; f' \
+                -c http.version=HTTP/1.1 \
+                -c http.postBuffer=524288000 \
+                -c http.lowSpeedLimit=1000 \
+                -c http.lowSpeedTime=120 \
                 "$@"
+          }
+
+          retry_push() {
+            local label="$1"
+            shift
+            local attempt
+            for attempt in 1 2 3; do
+              echo "${label} (attempt ${attempt}/3)..."
+              if git_gitee push --progress "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "::error::${label} failed after 3 attempts."
+                return 1
+              fi
+              echo "Retrying in 30 seconds..."
+              sleep 30
+            done
           }
 
           # Publish branches and tags first so the target default branch exists
           # on Gitee before stale refs are pruned.
-          git_gitee push --force gitee 'refs/remotes/origin/*:refs/heads/*'
+          retry_push "Pushing branches to Gitee" --force gitee 'refs/remotes/origin/*:refs/heads/*'
           if [ -n "$(git tag)" ]; then
-            git_gitee push --force --tags gitee
+            retry_push "Pushing tags to Gitee" --force --tags gitee
           fi
 
-          # Keep the Gitee default branch in sync with the GitHub default branch.
-          curl -fsS -X PATCH "${repo_url}?access_token=${GITEE_TOKEN}" \
+          echo "Updating the Gitee default branch to ${GITEE_DEFAULT_BRANCH}..."
+          curl_gitee -X PATCH "${repo_url}?access_token=${GITEE_TOKEN}" \
             -H "Content-Type: application/json" \
             -d "$(jq -cn --arg name "${repo_name}" --arg branch "${GITEE_DEFAULT_BRANCH}" '{name: $name, default_branch: $branch}')" \
             > /dev/null
 
           # Remove Gitee branches that no longer exist on GitHub.
-          git_gitee push --force --prune gitee 'refs/remotes/origin/*:refs/heads/*'
+          retry_push "Pruning Gitee branches" --force --prune gitee 'refs/remotes/origin/*:refs/heads/*'
 
           echo "Mirrored ${GITHUB_REPOSITORY} to https://gitee.com/${gitee_user}/${repo_name}"
